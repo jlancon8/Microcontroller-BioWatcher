@@ -1,4 +1,12 @@
-
+/*
+ * BioWatcherClient.cpp
+ *
+ * implementation of the wifi/tcp client, see BioWatcherClient.h.
+ * protocol: one text command per line, one text response per line.
+ *   AUTOREGISTER <type> <sensors> <longitude> <latitude>  ->  OK ...,<key>
+ *   GETCONFIG <key>                                       ->  OK interval:<seconds>
+ *   STOREMEASURE <type> <value> <key>                     ->  OK
+ */
 #include "BioWatcherClient.h"
 #include "AppConfig.h"
 #include <Preferences.h>
@@ -8,27 +16,13 @@ static const char *PREFERENCES_KEY = "device_key";
 static const char *PREFERENCES_INTERVAL_KEY = "sendInterval";
 
 static const uint32_t DEFAULT_SEND_INTERVAL_SECONDS = MEASURE_INTERVAL_MS / 1000;
-static const uint32_t CONFIG_REFRESH_INTERVAL_MS = 60000;
+
+// ---------------------------------------------------------------------------
+// public
+// ---------------------------------------------------------------------------
 
 void BioWatcherClient::begin() {
-    Preferences preferences;
-    preferences.begin(PREFERENCES_NAMESPACE, true);
-
-    deviceKey = preferences.getString(PREFERENCES_KEY, "");
-    sendIntervalSeconds = preferences.getUInt(
-        PREFERENCES_INTERVAL_KEY,
-        DEFAULT_SEND_INTERVAL_SECONDS
-    );
-
-    preferences.end();
-
-    if (sendIntervalSeconds == 0) {
-        sendIntervalSeconds = DEFAULT_SEND_INTERVAL_SECONDS;
-    }
-
-    Serial.print("saved send interval: ");
-    Serial.print(sendIntervalSeconds);
-    Serial.println(" seconds");
+    loadSettings();
 
     connectWiFi();
 
@@ -39,14 +33,14 @@ void BioWatcherClient::begin() {
 
 void BioWatcherClient::loop() {
     if (WiFi.status() != WL_CONNECTED) {
-        if (millis() - lastWifiAttempt >= 10000) {
+        if (millis() - lastWifiAttempt >= WIFI_RETRY_INTERVAL_MS) {
             connectWiFi();
         }
         return;
     }
 
     if (!client.connected() &&
-        millis() - lastServerAttempt >= 5000) {
+        millis() - lastServerAttempt >= SERVER_RETRY_INTERVAL_MS) {
         connectServer();
     }
 
@@ -64,6 +58,135 @@ uint32_t BioWatcherClient::getSendIntervalMs() {
     return sendIntervalSeconds * 1000UL;
 }
 
+bool BioWatcherClient::sendMeasurement(const char *type, float value) {
+    // always check the connection before sending
+    if (!isConnected() || deviceKey.length() == 0) {
+        return false;
+    }
+
+    String command = "STOREMEASURE ";
+    command += type;
+    command += " ";
+    command += String(value, 2);
+    command += " ";
+    command += deviceKey;
+
+    String response;
+
+    if (!sendCommand(command, response)) {
+        Serial.println("measurement upload timed out");
+        client.stop();
+        return false;
+    }
+
+    Serial.print(type);
+    Serial.print(" -> ");
+    Serial.println(response);
+
+    if (!response.startsWith("OK")) {
+        Serial.println("server did not confirm measurement");
+        return false;
+    }
+
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// flash storage
+// ---------------------------------------------------------------------------
+
+// load the device key and the send interval saved in flash
+void BioWatcherClient::loadSettings() {
+    sendIntervalSeconds = DEFAULT_SEND_INTERVAL_SECONDS;
+
+    Preferences preferences;
+
+    // read/write mode so the namespace is created on the very first boot
+    if (!preferences.begin(PREFERENCES_NAMESPACE, false)) {
+        Serial.println("failed to open preferences, using default settings");
+        return;
+    }
+
+    deviceKey = preferences.getString(PREFERENCES_KEY, "");
+    sendIntervalSeconds = preferences.getUInt(
+        PREFERENCES_INTERVAL_KEY,
+        DEFAULT_SEND_INTERVAL_SECONDS
+    );
+
+    preferences.end();
+
+    if (sendIntervalSeconds == 0) {
+        sendIntervalSeconds = DEFAULT_SEND_INTERVAL_SECONDS;
+    }
+
+    Serial.print("saved send interval: ");
+    Serial.print(sendIntervalSeconds);
+    Serial.println(" seconds");
+}
+
+// keep the device key in memory and in flash
+bool BioWatcherClient::saveDeviceKey(const String &key) {
+    deviceKey = key;
+
+    Preferences preferences;
+
+    if (!preferences.begin(PREFERENCES_NAMESPACE, false)) {
+        Serial.println("failed to open preferences");
+        deviceKey = "";
+        return false;
+    }
+
+    const size_t savedBytes = preferences.putString(PREFERENCES_KEY, deviceKey);
+    preferences.end();
+
+    if (savedBytes == 0) {
+        Serial.println("failed to save device key");
+        deviceKey = "";
+        return false;
+    }
+
+    Serial.print("device registered, key saved: ");
+    Serial.println(deviceKey);
+
+    return true;
+}
+
+// clear the saved device key
+bool BioWatcherClient::clearDeviceKey() {
+    Preferences preferences;
+
+    if (!preferences.begin(PREFERENCES_NAMESPACE, false)) {
+        Serial.println("failed to open preferences to clear device key");
+        return false;
+    }
+
+    preferences.remove(PREFERENCES_KEY);
+    preferences.end();
+
+    deviceKey = "";
+
+    Serial.println("old device key cleared");
+
+    return true;
+}
+
+// save the new send interval in flash (the in-memory value is set by the caller)
+void BioWatcherClient::saveSendInterval(uint32_t seconds) {
+    Preferences preferences;
+
+    if (!preferences.begin(PREFERENCES_NAMESPACE, false)) {
+        Serial.println("failed to open preferences to save send interval");
+        return;
+    }
+
+    preferences.putUInt(PREFERENCES_INTERVAL_KEY, seconds);
+    preferences.end();
+}
+
+// ---------------------------------------------------------------------------
+// connections
+// ---------------------------------------------------------------------------
+
 bool BioWatcherClient::connectWiFi() {
     lastWifiAttempt = millis();
 
@@ -79,7 +202,7 @@ bool BioWatcherClient::connectWiFi() {
     const unsigned long startedAt = millis();
 
     while (WiFi.status() != WL_CONNECTED &&
-           millis() - startedAt < 15000) {
+           millis() - startedAt < WIFI_CONNECT_TIMEOUT_MS) {
         delay(250);
         Serial.print(".");
     }
@@ -130,35 +253,13 @@ bool BioWatcherClient::connectServer() {
     return true;
 }
 
-// clear the saved device key
-bool BioWatcherClient::clearDeviceKey() {
-    Preferences preferences;
+// ---------------------------------------------------------------------------
+// registration
+// ---------------------------------------------------------------------------
 
-    if (!preferences.begin(PREFERENCES_NAMESPACE, false)) {
-        Serial.println("failed to open preferences to clear device key");
-        return false;
-    }
-
-    preferences.remove(PREFERENCES_KEY);
-    preferences.end();
-
-    deviceKey = "";
-
-    Serial.println("old device key cleared");
-
-    return true;
-}
-
+// ask the server for a new device key and save it in flash
 bool BioWatcherClient::registerDevice() {
-    String command = "AUTOREGISTER ";
-    command += DEVICE_TYPE;
-    command += " ";
-    command += SENSOR_LIST;
-    command += " ";
-    command += String(DEVICE_LONGITUDE, 6);
-    command += " ";
-    command += String(DEVICE_LATITUDE, 6);
-
+    const String command = buildRegisterCommand();
     String response;
 
     Serial.print("sending registration command: ");
@@ -173,11 +274,33 @@ bool BioWatcherClient::registerDevice() {
     Serial.print("registration response: ");
     Serial.println(response);
 
-    response.trim();
+    String newDeviceKey;
 
+    if (!extractDeviceKey(response, newDeviceKey) ||
+        !saveDeviceKey(newDeviceKey)) {
+        client.stop();
+        return false;
+    }
+
+    return true;
+}
+
+String BioWatcherClient::buildRegisterCommand() {
+    String command = "AUTOREGISTER ";
+    command += DEVICE_TYPE;
+    command += " ";
+    command += SENSOR_LIST;
+    command += " ";
+    command += String(DEVICE_LONGITUDE, 6);
+    command += " ";
+    command += String(DEVICE_LATITUDE, 6);
+    return command;
+}
+
+// the key is the last comma separated field of "OK ...,<key>"
+bool BioWatcherClient::extractDeviceKey(const String &response, String &key) {
     if (!response.startsWith("OK ")) {
         Serial.println("server rejected device registration");
-        client.stop();
         return false;
     }
 
@@ -185,66 +308,56 @@ bool BioWatcherClient::registerDevice() {
 
     if (lastComma < 0) {
         Serial.println("registration response does not contain a device key");
-        client.stop();
         return false;
     }
 
-    String newDeviceKey = response.substring(lastComma + 1);
-    newDeviceKey.trim();
+    key = response.substring(lastComma + 1);
+    key.trim();
 
-    if (newDeviceKey.length() == 0) {
+    if (key.length() == 0) {
         Serial.println("received device key is empty");
-        client.stop();
         return false;
     }
-
-    deviceKey = newDeviceKey;
-
-    Preferences preferences;
-
-    if (!preferences.begin(PREFERENCES_NAMESPACE, false)) {
-        Serial.println("failed to open preferences");
-        deviceKey = "";
-        client.stop();
-        return false;
-    }
-
-    const size_t savedBytes = preferences.putString(
-        PREFERENCES_KEY,
-        deviceKey
-    );
-
-    preferences.end();
-
-    if (savedBytes == 0) {
-        Serial.println("failed to save device key");
-        deviceKey = "";
-        client.stop();
-        return false;
-    }
-
-    Serial.print("device registered, key saved: ");
-    Serial.println(deviceKey);
 
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// configuration
+// ---------------------------------------------------------------------------
+
+// fetch the configuration and apply it, re-registering if the key is invalid
 bool BioWatcherClient::refreshConfig() {
     if (!isConnected()) {
         return false;
     }
 
-    // request configuration using the saved device key
-    String command = "GETCONFIG ";
-    command += deviceKey;
+    lastConfigAttempt = millis();
 
     String response;
 
-    lastConfigAttempt = millis();
+    if (!requestConfig(response)) {
+        client.stop();
+        return false;
+    }
+
+    // check whether the saved device key is still valid
+    if (response.startsWith("ERR invalid module key")) {
+        if (!recoverFromInvalidKey(response)) {
+            return false;
+        }
+    }
+
+    return applyConfigResponse(response);
+}
+
+// send GETCONFIG with the current key
+bool BioWatcherClient::requestConfig(String &response) {
+    String command = "GETCONFIG ";
+    command += deviceKey;
 
     if (!sendCommand(command, response)) {
         Serial.println("configuration request failed");
-        client.stop();
         return false;
     }
 
@@ -253,46 +366,64 @@ bool BioWatcherClient::refreshConfig() {
     Serial.print("configuration response: ");
     Serial.println(response);
 
-    // check whether the saved device key is still valid
-    if (response.startsWith("ERR invalid module key")) {
-        Serial.println("saved device key is invalid");
-        Serial.println("starting automatic device registration");
+    return true;
+}
 
-        // remove the invalid key from preferences
-        if (!clearDeviceKey()) {
-            client.stop();
-            return false;
-        }
+// remove the invalid key, register again, then request the config again
+bool BioWatcherClient::recoverFromInvalidKey(String &response) {
+    Serial.println("saved device key is invalid");
+    Serial.println("starting automatic device registration");
 
-        // register the device again
-        if (!registerDevice()) {
-            Serial.println("automatic device registration failed");
-            client.stop();
-            return false;
-        }
-
-        // request configuration again with the new key
-        command = "GETCONFIG ";
-        command += deviceKey;
-
-        if (!sendCommand(command, response)) {
-            Serial.println("configuration request failed after registration");
-            client.stop();
-            return false;
-        }
-
-        response.trim();
-
-        Serial.print("new configuration response: ");
-        Serial.println(response);
+    if (!clearDeviceKey()) {
+        client.stop();
+        return false;
     }
 
-    // validate configuration response
+    if (!registerDevice()) {
+        Serial.println("automatic device registration failed");
+        client.stop();
+        return false;
+    }
+
+    if (!requestConfig(response)) {
+        Serial.println("configuration request failed after registration");
+        client.stop();
+        return false;
+    }
+
+    return true;
+}
+
+// validate the "OK interval:<seconds>" response and apply the new interval
+bool BioWatcherClient::applyConfigResponse(const String &response) {
     if (!response.startsWith("OK interval:")) {
         Serial.println("invalid configuration response");
         return false;
     }
 
+    uint32_t newInterval = 0;
+
+    if (!parseInterval(response, newInterval)) {
+        return false;
+    }
+
+    if (newInterval == sendIntervalSeconds) {
+        Serial.println("send interval unchanged");
+        return true;
+    }
+
+    sendIntervalSeconds = newInterval;
+    saveSendInterval(sendIntervalSeconds);
+
+    Serial.print("send interval updated: ");
+    Serial.print(sendIntervalSeconds);
+    Serial.println(" seconds");
+
+    return true;
+}
+
+// extract the interval (seconds) after the ':' and check it is a valid number
+bool BioWatcherClient::parseInterval(const String &response, uint32_t &seconds) {
     const int separator = response.indexOf(':');
 
     if (separator < 0) {
@@ -313,72 +444,28 @@ bool BioWatcherClient::refreshConfig() {
         }
     }
 
-    const uint32_t newInterval = value.toInt();
-
-    if (newInterval == 0 || newInterval > 86400) {
+    // more than 6 digits is always out of range and could overflow toInt()
+    if (value.length() > 6) {
         Serial.println("send interval out of range");
         return false;
     }
 
-    if (newInterval != sendIntervalSeconds) {
-        sendIntervalSeconds = newInterval;
+    const uint32_t parsed = value.toInt();
 
-        Preferences preferences;
-
-        if (preferences.begin(PREFERENCES_NAMESPACE, false)) {
-            preferences.putUInt(
-                PREFERENCES_INTERVAL_KEY,
-                sendIntervalSeconds
-            );
-            preferences.end();
-        }
-
-        Serial.print("send interval updated: ");
-        Serial.print(sendIntervalSeconds);
-        Serial.println(" seconds");
-    } else {
-        Serial.println("send interval unchanged");
+    if (parsed == 0 || parsed > MAX_SEND_INTERVAL_SECONDS) {
+        Serial.println("send interval out of range");
+        return false;
     }
 
+    seconds = parsed;
     return true;
 }
 
-bool BioWatcherClient::sendMeasurement(const char *type, float value) {
-    if (!isConnected() || deviceKey.length() == 0) {
-        return false;
-    }
+// ---------------------------------------------------------------------------
+// low level protocol
+// ---------------------------------------------------------------------------
 
-    String command = "STOREMEASURE ";
-    command += type;
-    command += " ";
-    command += String(value, 2);
-    command += " ";
-    command += deviceKey;
-
-    String response;
-
-    if (!sendCommand(command, response)) {
-        Serial.println("measurement upload timed out");
-        client.stop();
-        return false;
-    }
-
-    Serial.print(type);
-    Serial.print(" -> ");
-    Serial.println(response);
-
-    if (!response.startsWith("OK")) {
-        Serial.println("server did not confirm measurement");
-        return false;
-    }
-
-    return true;
-}
-
-bool BioWatcherClient::sendCommand(
-    const String &command,
-    String &response
-) {
+bool BioWatcherClient::sendCommand(const String &command, String &response) {
     if (!client.connected()) {
         return false;
     }
@@ -386,13 +473,11 @@ bool BioWatcherClient::sendCommand(
     client.print(command);
     client.print('\n');
 
-    return readLine(response, 10000);
+    return readLine(response, SERVER_RESPONSE_TIMEOUT_MS);
 }
 
-bool BioWatcherClient::readLine(
-    String &response,
-    uint32_t timeoutMs
-) {
+// read one line (up to '\n') from the server, false on timeout or empty line
+bool BioWatcherClient::readLine(String &response, uint32_t timeoutMs) {
     response = "";
 
     const unsigned long startedAt = millis();
